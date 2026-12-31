@@ -107,6 +107,9 @@ def week_id(d):
     return f"{y}{w:02d}"
 
 
+# 부동산원은 연말 주를 다음 해 1주차로 매기기도 한다 (2026-12-28 주 = 202701, ISO 로는 202653).
+# 끝 주차를 넉넉히 두 주 뒤로 잡아야 새 주를 놓치지 않는다. 아직 없는 주는 응답에 안 나올 뿐이다.
+WEEK_END = week_id(TODAY + dt.timedelta(days=14))
 Y1 = days_ago(370)
 Y3 = days_ago(3 * 365 + 31)
 
@@ -252,7 +255,7 @@ def ecos_foreign_flows():
 
 def weekly_national(statbl):
     rows = reb(statbl, "WK", CLS_ID=REB_NATIONWIDE, ITM_ID=10001,
-               START_WRTTIME=week_id(days_ago(400)), END_WRTTIME=week_id(TODAY))
+               START_WRTTIME=week_id(days_ago(400)), END_WRTTIME=WEEK_END)
     by_week = {r["WRTTIME_IDTFR_ID"]: [r["WRTTIME_DESC"], round(r["DTA_VAL"], 4)] for r in rows}
     return [by_week[k] for k in sorted(by_week)]
 
@@ -284,7 +287,7 @@ def top_lists(items, n=10):
 def weekly_regions(statbl):
     """전주 대비 변동률: 전국 시도 + 수도권 시군구 지도 값, 전국 / 서울 / 경기·인천 TOP10."""
     rows = reb(statbl, "WK", ITM_ID=10001,
-               START_WRTTIME=week_id(days_ago(35)), END_WRTTIME=week_id(TODAY))
+               START_WRTTIME=week_id(days_ago(35)), END_WRTTIME=WEEK_END)
     weeks = sorted({r["WRTTIME_IDTFR_ID"] for r in rows})
     if len(weeks) < 2:
         raise RuntimeError("주간 지역 데이터 부족")
@@ -441,13 +444,22 @@ def data_go(path, params):
     text = raw.decode("utf-8", "replace").strip()
     if text.startswith("{"):
         d = json.loads(text)
-        body = d.get("response", d).get("body", {})
+        d = d.get("response", d)
+        head = d.get("header") or d.get("cmmMsgHeader") or {}
+        code = str(head.get("resultCode") or head.get("returnReasonCode") or "")
+        if code == "03":  # 해당 자료 없음
+            return [], 0
+        if code not in ("000", "00", ""):
+            raise ApiCodeError(f"{path}: {code} {head.get('resultMsg') or head.get('returnAuthMsg') or ''}")
+        body = d.get("body") or {}
         items = (body.get("items") or {})
         items = items.get("item", []) if isinstance(items, dict) else items
         items = [items] if isinstance(items, dict) else items
         return items, int(body.get("totalCount") or len(items))
     root = ET.fromstring(raw)
     code = root.findtext(".//resultCode") or root.findtext(".//returnReasonCode") or ""
+    if code == "03":  # 해당 자료 없음
+        return [], 0
     if code not in ("000", "00", ""):
         raise ApiCodeError(f"{path}: {code} {root.findtext('.//resultMsg') or root.findtext('.//returnAuthMsg') or ''}")
     items = [{c.tag: (c.text or "").strip() for c in it} for it in root.iter("item")]
@@ -506,16 +518,16 @@ def kapt_units(state, code, deal):
     """K-apt 공동주택 정보에서 세대수 (이름으로 단지를 맞춘다). 못 찾으면 None."""
     lists = state.setdefault("kapt", {})
     if code not in lists:
-        rows = None
-        for path in ("AptListService3/getSigunguAptList3", "AptListService2/getSigunguAptList"):
+        rows, why = None, ""
+        for path in ("AptListService4/getSigunguAptList4", "AptListService3/getSigunguAptList3"):
             try:
                 items, _ = data_go(path, {"sigunguCode": code, "pageNo": 1, "numOfRows": 3000})
                 rows = [[i.get("kaptCode"), i.get("kaptName"), i.get("as3") or i.get("as4") or ""] for i in items]
                 break
-            except Exception:  # noqa: BLE001 - 다음 버전 주소로
-                continue
+            except Exception as e:  # noqa: BLE001 - 다음 버전 주소로
+                why = why or str(e)
         if rows is None:
-            raise RuntimeError("공동주택 단지 목록 API 응답 없음 (활용신청 필요)")
+            raise RuntimeError(f"공동주택 단지 목록 API 실패 ({why})")
         lists[code] = rows
     target = norm_name(deal["name"])
     cands = [r for r in lists[code] if r[0] and (norm_name(r[1]) == target
@@ -523,17 +535,19 @@ def kapt_units(state, code, deal):
     cands.sort(key=lambda r: (r[2] != deal["dong"], norm_name(r[1]) != target))
     if not cands:
         return None
-    for path in ("AptBasisInfoServiceV4/getAphusBassInfoV4", "AptBasisInfoServiceV5/getAphusBassInfoV5",
-                 "AptBasisInfoServiceV3/getAphusBassInfoV3"):
+    why = ""
+    for path in ("AptBasisInfoServiceV5/getAphusBassInfoV5", "AptBasisInfoServiceV4/getAphusBassInfoV4"):
         try:
             items, _ = data_go(path, {"kaptCode": cands[0][0]})
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            why = why or str(e)
             continue
         for it in items:
             n = str(it.get("kaptdaCnt") or it.get("hoCnt") or "").replace(",", "")
             if n.isdigit() and int(n) > 0:
                 return int(n)
-    raise RuntimeError("공동주택 기본정보 API 응답 없음 (활용신청 필요)")
+        return None  # 응답은 왔는데 세대수가 비어 있는 단지
+    raise RuntimeError(f"공동주택 기본정보 API 실패 ({why})")
 
 
 def apply_deal(state, deal, today, record):
@@ -571,39 +585,42 @@ def apt_highs(errors):
         state["codes"] = metro_sgg()
     codes = state["codes"]
     today, this_month = TODAY.isoformat(), TODAY.strftime("%Y-%m")
-    recent = month_add(this_month, -2)  # 이 달 이후 거래는 '이미 본 거래' 목록으로 새 신고분을 가려낸다
     recent_cut = days_ago(30).isoformat()
+    state.pop("bad", None)  # 예전 방식의 '제외 지역' 목록 (서버 장애 때 전 지역이 영구 제외되던 문제로 없앰)
+    # 마지막으로 끝까지 확인한 날. 기록이 없으면 본 거래 중 가장 최근 달로 짐작한다
+    last = state.get("last") or max(state["seen"].values(), default=month_add(this_month, -2)) + "-01"
+    catch_up = last < days_ago(3).isoformat()  # 며칠 이상 멈췄다가 다시 도는 경우
+    fetch_from = min(month_add(this_month, -1), month_add(last[:7], -1))
+    recent = min(month_add(this_month, -2), fetch_from)  # 이 달 이후 거래는 '이미 본 거래' 목록으로 새 신고분을 가려낸다
     began = time.time()
 
-    def take(deals, record):
+    def take(deals, record, found=lambda d: today):
         for d in deals:
             if d["date"][:7] >= recent:
                 if d["id"] in state["seen"] and not d["cancel"]:
                     continue
                 state["seen"][d["id"]] = d["date"][:7]
-            apply_deal(state, d, today, record(d))
+            apply_deal(state, d, found(d), record(d))
 
     def save():
         RT_STATE.parent.mkdir(parents=True, exist_ok=True)
         RT_STATE.write_text(json.dumps(state, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
-    skipped = []
+    skipped, in_row = [], 0
 
     def deals(code, ym):
-        # 지역 코드 하나가 오류로 답하면(옛 시 코드 등) 그 지역·달만 건너뛴다.
-        # 키·한도·접속 문제면 바로 멈추고, 다음 실행 때 같은 자리부터 다시 한다 (get_bytes 가 이미 3번 재시도)
-        bad = state.setdefault("bad", {})
-        if bad.get(code, 0) >= 3:  # 세 번 연속 오류 난 코드는 더 묻지 않는다
-            return []
+        # 지역 하나가 오류로 답하면 이번 실행에서만 그 지역·달을 건너뛴다 (다음 실행 때 다시 묻는다).
+        # 키·한도·접속 문제거나 5번 연속 오류면(서버 장애) 바로 멈춘다 (get_bytes 가 이미 3번 재시도)
+        nonlocal in_row
         try:
-            deals_ = rt_deals(code, ym)
-            bad.pop(code, None)
-            return deals_
+            out_ = rt_deals(code, ym)
+            in_row = 0
+            return out_
         except Exception as e:  # noqa: BLE001
             msg = f"{code}/{ym}: {e}"
-            if not isinstance(e, ApiCodeError) or re.search(r"KEY|LIMIT", str(e), re.I):
+            in_row += 1
+            if not isinstance(e, ApiCodeError) or re.search(r"KEY|LIMIT", str(e), re.I) or in_row >= 5:
                 raise RuntimeError(f"실거래가 조회 실패 — {msg}") from None
-            bad[code] = bad.get(code, 0) + 1
             skipped.append(msg)
             return []
 
@@ -619,10 +636,27 @@ def apt_highs(errors):
                 state["pos"], state["next"] = 0, month_add(state["next"], 1)
 
         # 2) 다 모았으면 매일: 지난달·이번 달 신고분 중 처음 보는 거래만 비교 (신고는 계약 후 30일 안)
-        if state["next"] > this_month and calls == 0:
-            for code, _ in codes:
-                for ym in (month_add(this_month, -1), this_month):
-                    take(deals(code, ym), lambda d: True)
+        #    한동안 멈췄다면 멈춘 달의 전달부터 훑고, 신고된 날을 알 수 없으니 계약일을 찾은 날로 친다
+        #    (달이 바뀐 날은 1)에서 새 달 80건 남짓을 읽은 뒤 이어서 돈다)
+        if state["next"] > this_month and calls >= 200:  # 과거 자료를 막 다 모은 실행: 최근 달까지 방금 읽었다
+            state["last"] = today
+        elif state["next"] > this_month:
+            months = [fetch_from]
+            while months[-1] < this_month:
+                months.append(month_add(months[-1], 1))
+            got = 0
+            for ym in months:  # 최고가를 순서대로 쌓으려고 달을 먼저 돈다
+                for code, _ in codes:
+                    batch = deals(code, ym)
+                    got += len(batch)
+                    if catch_up:
+                        take(batch, lambda d: d["date"] >= recent_cut, lambda d: min(d["date"], today))
+                    else:
+                        take(batch, lambda d: True)
+            if not got:  # 두 달 치 수도권 거래가 0건일 수는 없다: 조용히 넘어가지 않는다
+                raise RuntimeError("실거래가 응답이 모두 비어 있음")
+            if len(skipped) < 5:
+                state["last"] = today
     finally:  # 중간에 실패해도 여기까지 모은 최고가표는 남긴다
         state["seen"] = {k: v for k, v in state["seen"].items() if v >= recent}
         state["highs"] = [h for h in state["highs"] if h["found"] >= recent_cut]
